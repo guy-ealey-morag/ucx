@@ -229,11 +229,13 @@ protected:
         }
     }
 
-    void check_nic_owners(const topology_shape_t &config,
-                          const std::vector<size_t> &expected_owners)
+    void check_port_owners(const topology_shape_t &config,
+                           const std::vector<size_t> &expected_owners)
     {
+        const size_t num_ports = config.num_nics() * config.num_nic_ports;
+
         /* Validate the expected owners vector. */
-        ASSERT_EQ(config.num_nics(), expected_owners.size());
+        ASSERT_EQ(num_ports, expected_owners.size());
         for (size_t owner_idx = 0; owner_idx < expected_owners.size();
              ++owner_idx) {
             ASSERT_LT(expected_owners[owner_idx], config.num_gpus());
@@ -242,12 +244,15 @@ protected:
         /* Expected number of assigned NIC ports per physical GPU. */
         std::vector<size_t> expected_port_counts(config.num_gpus(), 0);
 
-        /* Verify that each NIC has exactly one expected physical GPU owner. */
-        for (size_t nic_idx = 0; nic_idx < config.num_nics(); ++nic_idx) {
-            const size_t expected_owner = expected_owners[nic_idx];
+        /* Verify that each port has exactly one expected physical GPU owner. */
+        for (size_t port_idx = 0; port_idx < num_ports; ++port_idx) {
+            const size_t expected_owner = expected_owners[port_idx];
+            const ucs_sys_device_t port =
+                    nic_port_sys_dev(config, port_idx / config.num_nic_ports,
+                                     port_idx % config.num_nic_ports);
             size_t actual_owner         = config.num_gpus();
 
-            expected_port_counts[expected_owner] += config.num_nic_ports;
+            ++expected_port_counts[expected_owner];
 
             for (size_t gpu_idx = 0; gpu_idx < config.num_gpus(); ++gpu_idx) {
                 const ucs_sys_device_bitmap_t *nic_sys_dev_bitmap =
@@ -256,27 +261,14 @@ protected:
                                                                   gpu_idx, 0));
                 ASSERT_NE(nullptr, nic_sys_dev_bitmap);
 
-                size_t port_idx         = 0;
-                const bool gpu_owns_nic = ucp_gpu_nic_bitmap_get(
-                        nic_sys_dev_bitmap,
-                        nic_port_sys_dev(config, nic_idx, port_idx));
-
-                /* All ports of a NIC must have the same owner. */
-                for (port_idx = 1; port_idx < config.num_nic_ports;
-                     ++port_idx) {
-                    EXPECT_EQ(gpu_owns_nic,
-                              ucp_gpu_nic_bitmap_get(
-                                      nic_sys_dev_bitmap,
-                                      nic_port_sys_dev(config, nic_idx,
-                                                       port_idx)));
-                }
-
-                if (gpu_owns_nic) {
+                const bool gpu_owns_port =
+                        ucp_gpu_nic_bitmap_get(nic_sys_dev_bitmap, port);
+                if (gpu_owns_port) {
                     EXPECT_EQ(config.num_gpus(), actual_owner);
                     actual_owner = gpu_idx;
                 }
 
-                EXPECT_EQ(gpu_idx == expected_owner, gpu_owns_nic);
+                EXPECT_EQ(gpu_idx == expected_owner, gpu_owns_port);
                 EXPECT_FALSE(ucp_gpu_nic_bitmap_get(nic_sys_dev_bitmap,
                                                     UCS_SYS_DEVICE_ID_UNKNOWN));
             }
@@ -337,6 +329,8 @@ protected:
         }
     }
 
+    /* Check the owner of each NIC port, or that every GPU gets all NICs of its
+     * group if expected_owners is empty */
     void check_assignment(const topology_shape_t &config,
                           ucp_gpu_nic_assignment_mode_t mode,
                           const std::vector<size_t> &expected_owners)
@@ -360,36 +354,53 @@ protected:
             EXPECT_EQ(0ul, m_assignment.num_bitmaps);
         } else {
             check_gpu_device_aliases(config);
-            if (mode == UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED) {
-                ASSERT_TRUE(expected_owners.empty());
+            if (expected_owners.empty()) {
                 check_nic_shared(config);
             } else {
-                check_nic_owners(config, expected_owners);
+                check_port_owners(config, expected_owners);
             }
         }
     }
 
-    void check_assignment(size_t num_groups, size_t num_gpus_per_group,
-                          size_t num_nics_per_group,
-                          ucp_gpu_nic_assignment_mode_t mode,
-                          const std::vector<size_t> &expected_owners)
+    /* Check the owner of each port of NICs with num_nic_ports ports */
+    void check_port_assignment(size_t num_groups, size_t num_gpus_per_group,
+                               size_t num_nics_per_group, size_t num_nic_ports,
+                               ucp_gpu_nic_assignment_mode_t mode,
+                               const std::vector<size_t> &expected_owners)
     {
         topology_shape_t config;
 
         config.num_groups         = num_groups;
         config.num_gpus_per_group = num_gpus_per_group;
         config.num_nics_per_group = num_nics_per_group;
+        config.num_nic_ports      = num_nic_ports;
 
         /* Each GPU may appear as two devices if MPS MLOPart is enabled. */
         for (size_t num_gpu_devices = 1; num_gpu_devices <= 2;
              ++num_gpu_devices) {
-            /* Each NIC may appear as two ports if dual-port mode is enabled. */
-            for (size_t num_nic_ports = 1; num_nic_ports <= 2;
-                 ++num_nic_ports) {
-                config.num_gpu_devices = num_gpu_devices;
-                config.num_nic_ports   = num_nic_ports;
-                check_assignment(config, mode, expected_owners);
+            config.num_gpu_devices = num_gpu_devices;
+            check_assignment(config, mode, expected_owners);
+        }
+    }
+
+    /* Check the owner of each NIC, which owns all ports of the NIC */
+    void check_assignment(size_t num_groups, size_t num_gpus_per_group,
+                          size_t num_nics_per_group,
+                          ucp_gpu_nic_assignment_mode_t mode,
+                          const std::vector<size_t> &expected_owners)
+    {
+        /* Each NIC may appear as two ports if dual-port mode is enabled. */
+        for (size_t num_nic_ports = 1; num_nic_ports <= 2; ++num_nic_ports) {
+            std::vector<size_t> expected_port_owners;
+
+            for (auto owner : expected_owners) {
+                expected_port_owners.insert(expected_port_owners.end(),
+                                            num_nic_ports, owner);
             }
+
+            check_port_assignment(num_groups, num_gpus_per_group,
+                                  num_nics_per_group, num_nic_ports, mode,
+                                  expected_port_owners);
         }
     }
 
@@ -422,9 +433,11 @@ UCS_TEST_F(test_ucp_gpu_nic_assignment, flip_not_divisible) {
     check_assignment(2, 2, 5, UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP,
                      {0, 1, 1, 0, 0, /**/
                       2, 3, 3, 2, 2});
-    check_assignment(2, 3, 2, UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP,
-                     {0, 1, /**/
-                      3, 4});
+    /* Fewer NICs than GPUs: assign by port, or share fewer ports than GPUs */
+    check_port_assignment(2, 3, 2, 2, UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP,
+                          {0, 1, 2, 2, /**/
+                           3, 4, 5, 5});
+    check_port_assignment(2, 3, 2, 1, UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP, {});
 }
 
 UCS_TEST_F(test_ucp_gpu_nic_assignment, round_robin_divisible) {
@@ -441,15 +454,30 @@ UCS_TEST_F(test_ucp_gpu_nic_assignment, round_robin_not_divisible) {
     check_assignment(2, 2, 5, UCP_GPU_NIC_ASSIGNMENT_MODE_ROUND_ROBIN,
                      {0, 1, 0, 1, 0, /**/
                       2, 3, 2, 3, 2});
-    check_assignment(2, 3, 2, UCP_GPU_NIC_ASSIGNMENT_MODE_ROUND_ROBIN,
-                     {0, 1, /**/
-                      3, 4});
+    /* Fewer NICs than GPUs: assign by port, or share fewer ports than GPUs */
+    check_port_assignment(2, 3, 2, 2, UCP_GPU_NIC_ASSIGNMENT_MODE_ROUND_ROBIN,
+                          {0, 1, 2, 0, /**/
+                           3, 4, 5, 3});
+    check_port_assignment(2, 3, 2, 1, UCP_GPU_NIC_ASSIGNMENT_MODE_ROUND_ROBIN,
+                          {});
 }
 
 UCS_TEST_F(test_ucp_gpu_nic_assignment, shared) {
     check_assignment(3, 2, 4, UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED, {});
     /* More GPUs than NICs. */
     check_assignment(2, 3, 2, UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED, {});
+}
+
+UCS_TEST_F(test_ucp_gpu_nic_assignment, one_nic_per_two_gpus) {
+    for (auto mode : {UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP,
+                      UCP_GPU_NIC_ASSIGNMENT_MODE_ROUND_ROBIN}) {
+        /* Each GPU gets one port of a dual-port NIC */
+        check_port_assignment(2, 2, 1, 2, mode,
+                              {0, 1, /**/
+                               2, 3});
+        /* Both GPUs share a single-port NIC */
+        check_port_assignment(2, 2, 1, 1, mode, {});
+    }
 }
 
 UCS_TEST_F(test_ucp_gpu_nic_assignment, gpus_without_nics) {
@@ -461,27 +489,30 @@ UCS_TEST_F(test_ucp_gpu_nic_assignment, gpus_without_nics) {
             register_device(0xf3, UCS_SYS_DEVICE_USER_VALUE_EMPTY);
     std::string gpus;
 
-    /* flip gives the only NIC to the first GPU */
-    build_group({gpu0, gpu1}, {nic0});
+    /* Every mode leaves GPUs without NICs only in a group without NICs */
+    build_group({gpu0, gpu1}, {});
     build_assignment(UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP);
-    EXPECT_EQ(1u, find_gpus_without_nics(gpus));
+    EXPECT_EQ(2u, find_gpus_without_nics(gpus));
+    EXPECT_NE(std::string::npos, gpus.find(ucs_topo_sys_device_get_name(gpu0)))
+            << gpus;
     EXPECT_NE(std::string::npos, gpus.find(ucs_topo_sys_device_get_name(gpu1)))
             << gpus;
-    EXPECT_EQ(std::string::npos, gpus.find(ucs_topo_sys_device_get_name(gpu0)))
-            << gpus;
+
+    build_group({gpu0, gpu1}, {nic0});
+    build_assignment(UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP);
+    EXPECT_EQ(0u, find_gpus_without_nics(gpus)) << gpus;
 
     build_group({gpu0, gpu1}, {nic0, nic1});
     build_assignment(UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP);
     EXPECT_EQ(0u, find_gpus_without_nics(gpus)) << gpus;
 
-    /* shared leaves a GPU without NICs only in a group without NICs */
+    build_group({gpu0, gpu1}, {nic0});
+    build_assignment(UCP_GPU_NIC_ASSIGNMENT_MODE_ROUND_ROBIN);
+    EXPECT_EQ(0u, find_gpus_without_nics(gpus)) << gpus;
+
     build_group({gpu0, gpu1}, {nic0});
     build_assignment(UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED);
     EXPECT_EQ(0u, find_gpus_without_nics(gpus)) << gpus;
-
-    build_group({gpu0, gpu1}, {});
-    build_assignment(UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED);
-    EXPECT_EQ(2u, find_gpus_without_nics(gpus)) << gpus;
 }
 
 UCS_TEST_F(test_ucp_gpu_nic_assignment, hidden_gpus_without_nics) {
@@ -496,10 +527,12 @@ UCS_TEST_F(test_ucp_gpu_nic_assignment, hidden_gpus_without_nics) {
     build_assignment(UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP);
     EXPECT_EQ(0u, find_gpus_without_nics(gpus)) << gpus;
 
-    build_group({hidden, visible}, {nic});
+    build_group({hidden, visible}, {});
     build_assignment(UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP);
     EXPECT_EQ(1u, find_gpus_without_nics(gpus));
     EXPECT_NE(std::string::npos,
               gpus.find(ucs_topo_sys_device_get_name(visible)))
+            << gpus;
+    EXPECT_EQ(std::string::npos, gpus.find(ucs_topo_sys_device_get_name(hidden)))
             << gpus;
 }

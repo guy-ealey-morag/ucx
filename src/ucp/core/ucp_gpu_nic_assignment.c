@@ -34,6 +34,24 @@ typedef struct {
 } ucp_nics_string_buffers_t;
 
 
+/* Unit that flip and round_robin assign to a single GPU */
+typedef enum {
+    /* A NIC with all its PCI functions */
+    UCP_GPU_NIC_ASSIGNMENT_UNIT_NIC,
+    /* A single PCI function of a NIC */
+    UCP_GPU_NIC_ASSIGNMENT_UNIT_FUNCTION,
+    /* No unit: every GPU of the group gets every NIC of the group */
+    UCP_GPU_NIC_ASSIGNMENT_UNIT_GROUP
+} ucp_gpu_nic_assignment_unit_t;
+
+
+static const char *ucp_gpu_nic_assignment_unit_names[] = {
+    [UCP_GPU_NIC_ASSIGNMENT_UNIT_NIC]      = "nic",
+    [UCP_GPU_NIC_ASSIGNMENT_UNIT_FUNCTION] = "function",
+    [UCP_GPU_NIC_ASSIGNMENT_UNIT_GROUP]    = "group"
+};
+
+
 int ucp_gpu_nic_assignment_is_vera_rubin(void)
 {
     const unsigned num_devices = ucs_topo_num_devices();
@@ -99,6 +117,16 @@ ucp_gpu_nic_assignment_get_gpu_idx(ucp_gpu_nic_assignment_mode_t mode,
     return gpu_idx;
 }
 
+/* Adds a single PCI function of a NIC to the bitmap */
+static void
+ucp_gpu_nic_bitmap_add_function(ucs_sys_device_bitmap_t *nic_sys_dev_bitmap,
+                                ucs_sys_device_t nic_sys_dev)
+{
+    ucs_assertv(nic_sys_dev != UCS_SYS_DEVICE_ID_UNKNOWN, "nic_sys_dev=%u",
+                nic_sys_dev);
+    UCS_STATIC_BITMAP_SET(nic_sys_dev_bitmap, nic_sys_dev);
+}
+
 static void
 ucp_gpu_nic_bitmap_add_nic(ucs_sys_device_bitmap_t *nic_sys_dev_bitmap,
                            const ucs_topo_group_element_t *nic)
@@ -110,8 +138,23 @@ ucp_gpu_nic_bitmap_add_nic(ucs_sys_device_bitmap_t *nic_sys_dev_bitmap,
                 "invalid num_sys_devs: %zu", nic->num_sys_devs);
 
     ucs_carray_for_each(nic_sys_dev, nic->sys_devs, nic->num_sys_devs) {
-        ucs_assert(*nic_sys_dev != UCS_SYS_DEVICE_ID_UNKNOWN);
-        UCS_STATIC_BITMAP_SET(nic_sys_dev_bitmap, *nic_sys_dev);
+        ucp_gpu_nic_bitmap_add_function(nic_sys_dev_bitmap, *nic_sys_dev);
+    }
+}
+
+/* Copies to filtered_nic the PCI functions of the NIC that are in the bitmap */
+static void
+ucp_gpu_nic_assignment_filter_nic(const ucs_topo_group_element_t *nic,
+                                  const ucs_sys_device_bitmap_t *bitmap,
+                                  ucs_topo_group_element_t *filtered_nic)
+{
+    const ucs_sys_device_t *nic_sys_dev;
+
+    filtered_nic->num_sys_devs = 0;
+    ucs_carray_for_each(nic_sys_dev, nic->sys_devs, nic->num_sys_devs) {
+        if (ucp_gpu_nic_bitmap_get(bitmap, *nic_sys_dev)) {
+            filtered_nic->sys_devs[filtered_nic->num_sys_devs++] = *nic_sys_dev;
+        }
     }
 }
 
@@ -217,6 +260,7 @@ ucp_gpu_nic_assignment_log_gpu(const ucp_gpu_nic_assignment_t *assignment,
     UCP_GPU_NIC_STRING_BUFFERS_ONSTACK(nic_strbs, 256);
     const ucs_sys_device_bitmap_t *nic_sys_dev_bitmap;
     const ucs_topo_group_element_t *nic;
+    ucs_topo_group_element_t assigned_nic;
 
     ucs_assert((gpu->num_sys_devs > 0) &&
                (gpu->sys_devs[0] != UCS_SYS_DEVICE_ID_UNKNOWN));
@@ -229,11 +273,13 @@ ucp_gpu_nic_assignment_log_gpu(const ucp_gpu_nic_assignment_t *assignment,
     ucp_gpu_nic_assignment_append_gpu(gpu, &gpu_strb);
 
     ucs_array_for_each(nic, &group->nics) {
-        if (!ucp_gpu_nic_bitmap_get(nic_sys_dev_bitmap, nic->sys_devs[0])) {
+        ucp_gpu_nic_assignment_filter_nic(nic, nic_sys_dev_bitmap,
+                                          &assigned_nic);
+        if (assigned_nic.num_sys_devs == 0) {
             continue;
         }
 
-        ucp_gpu_nic_assignment_append_nic(nic, &nic_strbs);
+        ucp_gpu_nic_assignment_append_nic(&assigned_nic, &nic_strbs);
     }
 
     if (nic_strbs.count == 0) {
@@ -252,16 +298,22 @@ static void ucp_gpu_nic_assignment_log_unassigned_nics(
         const ucs_sys_device_bitmap_t *assigned_nics)
 {
     UCP_GPU_NIC_STRING_BUFFERS_ONSTACK(nic_strbs, 256);
+    ucs_sys_device_bitmap_t unassigned_nics = *assigned_nics;
     const ucs_topo_group_element_t *nic;
     const ucs_topo_group_t *nic_group;
+    ucs_topo_group_element_t unassigned_nic;
+
+    UCS_STATIC_BITMAP_NOT_INPLACE(&unassigned_nics);
 
     ucs_array_for_each(nic_group, groups) {
         ucs_array_for_each(nic, &nic_group->nics) {
-            if (ucp_gpu_nic_bitmap_get(assigned_nics, nic->sys_devs[0])) {
+            ucp_gpu_nic_assignment_filter_nic(nic, &unassigned_nics,
+                                              &unassigned_nic);
+            if (unassigned_nic.num_sys_devs == 0) {
                 continue;
             }
 
-            ucp_gpu_nic_assignment_append_nic(nic, &nic_strbs);
+            ucp_gpu_nic_assignment_append_nic(&unassigned_nic, &nic_strbs);
         }
     }
 
@@ -392,10 +444,10 @@ ucp_gpu_nic_assignment_init(ucp_gpu_nic_assignment_t *assignment,
     return UCS_OK;
 }
 
-static void
-ucp_gpu_nic_assignment_add_nic_to_gpu(ucp_gpu_nic_assignment_t *assignment,
-                                      const ucs_topo_group_element_t *gpu,
-                                      const ucs_topo_group_element_t *nic)
+/* Returns the NIC sys_dev bitmap of the GPU, to add NICs to */
+static ucs_sys_device_bitmap_t *
+ucp_gpu_nic_assignment_gpu_bitmap(ucp_gpu_nic_assignment_t *assignment,
+                                  const ucs_topo_group_element_t *gpu)
 {
     ucs_sys_device_bitmap_t *nic_sys_dev_bitmap;
 
@@ -407,29 +459,83 @@ ucp_gpu_nic_assignment_add_nic_to_gpu(ucp_gpu_nic_assignment_t *assignment,
             ucp_gpu_nic_assignment_lookup(assignment, gpu->sys_devs[0]));
     ucs_assert(nic_sys_dev_bitmap != NULL);
 
-    ucp_gpu_nic_bitmap_add_nic(nic_sys_dev_bitmap, nic);
+    return nic_sys_dev_bitmap;
+}
+
+/* Returns the number of PCI functions of all NICs in the group */
+static size_t
+ucp_gpu_nic_assignment_num_functions(const ucs_topo_group_t *group)
+{
+    size_t num_functions = 0;
+    const ucs_topo_group_element_t *nic;
+
+    ucs_array_for_each(nic, &group->nics) {
+        num_functions += nic->num_sys_devs;
+    }
+
+    return num_functions;
+}
+
+/* Returns the largest unit that gives each GPU of the group its own unit, or
+ * the whole group if no unit does or the mode is shared */
+static ucp_gpu_nic_assignment_unit_t
+ucp_gpu_nic_assignment_get_unit(const ucs_topo_group_t *group,
+                                ucp_gpu_nic_assignment_mode_t mode)
+{
+    size_t num_gpus = ucs_array_length(&group->gpus);
+
+    if (mode == UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED) {
+        return UCP_GPU_NIC_ASSIGNMENT_UNIT_GROUP;
+    }
+
+    if (ucs_array_length(&group->nics) >= num_gpus) {
+        return UCP_GPU_NIC_ASSIGNMENT_UNIT_NIC;
+    }
+
+    if (ucp_gpu_nic_assignment_num_functions(group) >= num_gpus) {
+        return UCP_GPU_NIC_ASSIGNMENT_UNIT_FUNCTION;
+    }
+
+    return UCP_GPU_NIC_ASSIGNMENT_UNIT_GROUP;
 }
 
 static void
 ucp_gpu_nic_assignment_add_group(ucp_gpu_nic_assignment_t *assignment,
                                  const ucs_topo_group_t *group,
-                                 ucp_gpu_nic_assignment_mode_t mode)
+                                 ucp_gpu_nic_assignment_mode_t mode,
+                                 ucp_gpu_nic_assignment_unit_t unit)
 {
     size_t num_gpus = ucs_array_length(&group->gpus);
+    size_t unit_idx = 0;
     const ucs_topo_group_element_t *gpu, *nic;
-    size_t nic_idx, gpu_idx;
+    const ucs_sys_device_t *nic_sys_dev;
+    size_t gpu_idx;
 
-    ucs_array_for_each_index(nic, nic_idx, &group->nics) {
-        if (mode == UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED) {
+    ucs_array_for_each(nic, &group->nics) {
+        if (unit == UCP_GPU_NIC_ASSIGNMENT_UNIT_GROUP) {
             /* Assign the NIC to every GPU in the group. */
             ucs_array_for_each(gpu, &group->gpus) {
-                ucp_gpu_nic_assignment_add_nic_to_gpu(assignment, gpu, nic);
+                ucp_gpu_nic_bitmap_add_nic(
+                        ucp_gpu_nic_assignment_gpu_bitmap(assignment, gpu),
+                        nic);
             }
-        } else {
+        } else if (unit == UCP_GPU_NIC_ASSIGNMENT_UNIT_NIC) {
             gpu_idx = ucp_gpu_nic_assignment_get_gpu_idx(mode, num_gpus,
-                                                         nic_idx);
+                                                         unit_idx++);
             gpu     = &ucs_array_elem(&group->gpus, gpu_idx);
-            ucp_gpu_nic_assignment_add_nic_to_gpu(assignment, gpu, nic);
+            ucp_gpu_nic_bitmap_add_nic(
+                    ucp_gpu_nic_assignment_gpu_bitmap(assignment, gpu), nic);
+        } else {
+            ucs_assertv(unit == UCP_GPU_NIC_ASSIGNMENT_UNIT_FUNCTION, "unit=%d",
+                        (int)unit);
+            ucs_carray_for_each(nic_sys_dev, nic->sys_devs, nic->num_sys_devs) {
+                gpu_idx = ucp_gpu_nic_assignment_get_gpu_idx(mode, num_gpus,
+                                                             unit_idx++);
+                gpu     = &ucs_array_elem(&group->gpus, gpu_idx);
+                ucp_gpu_nic_bitmap_add_function(
+                        ucp_gpu_nic_assignment_gpu_bitmap(assignment, gpu),
+                        *nic_sys_dev);
+            }
         }
     }
 }
@@ -441,6 +547,9 @@ ucp_gpu_nic_assignment_build(const ucs_topo_groups_t *groups,
 {
     ucp_gpu_nic_assignment_t assignment;
     const ucs_topo_group_t *group;
+    ucp_gpu_nic_assignment_unit_t unit;
+    ucs_log_level_t log_level;
+    size_t group_idx;
     ucs_status_t status;
 
     ucs_assert(groups != NULL);
@@ -454,12 +563,24 @@ ucp_gpu_nic_assignment_build(const ucs_topo_groups_t *groups,
         return status;
     }
 
-    ucs_array_for_each(group, groups) {
+    ucs_array_for_each_index(group, group_idx, groups) {
         if (ucs_array_is_empty(&group->gpus)) {
             continue;
         }
 
-        ucp_gpu_nic_assignment_add_group(&assignment, group, mode);
+        unit      = ucp_gpu_nic_assignment_get_unit(group, mode);
+        log_level = ((unit == UCP_GPU_NIC_ASSIGNMENT_UNIT_GROUP) &&
+                     (mode != UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED)) ?
+                            UCS_LOG_LEVEL_DIAG :
+                            UCS_LOG_LEVEL_DEBUG;
+        ucs_log(log_level,
+                "topology group %zu: assigning %zu nics (%zu functions) to "
+                "%zu gpus by %s",
+                group_idx, ucs_array_length(&group->nics),
+                ucp_gpu_nic_assignment_num_functions(group),
+                ucs_array_length(&group->gpus),
+                ucp_gpu_nic_assignment_unit_names[unit]);
+        ucp_gpu_nic_assignment_add_group(&assignment, group, mode, unit);
     }
 
     ucp_gpu_nic_assignment_log(&assignment, groups);
